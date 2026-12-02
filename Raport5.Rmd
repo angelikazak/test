@@ -1,0 +1,621 @@
+---
+title: "Podstawowe operacje w R - część 4."
+subtitle: "Czyszczenie danych"
+author: "Twoje imię i nazwisko"
+date: Opublikowane `r format(Sys.time(), "%A %d %B %Y")`
+output:
+  rmdformats::readthedown:
+    highlight: kate
+    toc_float: true
+    toc_depth: 4
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, message=FALSE, warning=FALSE, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+options(scipen = 999, digits=6) 
+if(!require('DMwR')) install.packages("https://cran.r-project.org/src/contrib/Archive/DMwR/DMwR_0.4.1.tar.gz", repos=NULL, type="source", dependencies=TRUE)
+library(dplyr) # ładuję biblioteki
+library(ggplot2)
+library(rmdformats)
+library(validate)
+library(validatetools)
+library(dcmodify)
+library(errorlocate)
+library(deductive)
+library(VIM)
+library(simputation)
+library(lumberjack)
+library(ISLR) 
+library(dlookr)
+library(xts)
+library(quantmod)
+library(ROCR)
+library(DMwR)
+library(Information)
+library(scorecard)
+```
+
+## Walidacja danych
+
+**Definicja**
+
+> An activity, checking whether a combination of values comes from a
+> predefined set of allowed value combinations.
+
+**Przykłady**
+
+-   Czy zyski są trzymane jako liczba (nie text)?
+
+-   Czy wiek >= 0?
+
+-   Kiedy wiek \< 15, czy status_pracy == "brak pracy"?
+
+-   Czy średni obrót w firmie jest dodatni?
+
+## Reguły
+
+Rozpatrzmy następujący zbiór danych. Co widzisz w początkowych wierszach?
+
+```{r}
+data(retailers)
+head(retailers[3:7],3)
+# dodajmy ID
+retailers$rec_id <- sprintf("%03d",1:nrow(retailers))
+```
+
+Zdefiniujmy szereg reguł, które muszą spełniać nasze dane.
+
+```{r}
+rules <- validator(
+turnover + other.rev == total.rev
+, turnover >= 0
+, other.rev >= 0
+, total.rev >= 0
+, if (staff > 0) staff.costs > 0
+)
+```
+
+Pora zobaczyć, czy nasz zbiór danych spełnia te reguły...
+
+```{r}
+cf <- confront(retailers, rules, key="rec_id")
+summary(cf)
+barplot(cf, main="retailers")
+#as.data.frame(cf) %>% head()
+```
+
+## Zarządzanie regułami
+
+**Problem**
+
+Zestawy reguł często rosną organicznie i prawie nie są przycinane. W rezultacie, mogą zawierać redundancje lub sprzeczności, które sprawiają, że zestaw reguł staje się nieefektywny i trudny do zrozumienia.
+
+**Pomysł**
+
+Automatycznie wyeliminuj nadmiarowość i sprzeczności (na tyle jak to możliwe)!
+
+```{r}
+
+rules
+
+rules <- simplify_rules(rules)
+
+```
+
+## Modyfikacje danych
+
+**Obserwacja**
+Do około 50% zmian w danych można wykonać ręcznie (lub skryptowo) na podstawie bezpośredniego wkładu ekspertów dziedzinowych.
+
+**Pytanie** Czy możemy wesprzeć wykorzystanie wiedzy z domeny zewnętrznej w procesie czyszczenia danych, jednocześnie oddzielając ją od kodu?
+
+Spójrzmy na możliwości pakietu 'dcmodify'.
+
+1.  Zdefiniuje on reguły modyfikujące w wierszu poleceń lub oddzielnym pliku tekstowym
+
+2.  Dodaje metadane do reguł modyfikujących
+
+3.  Czyta, sprawdza, manipuluje i stosuje reguły dla danych
+
+```{r}
+m <- modifier(
+if (other.rev < 0) other.rev <- -1 * other.rev
+)
+modified <- modify(retailers, m)
+head(modified[3:7], 3)
+```
+
+## Lokalizacja błędów
+
+**Pytanie**
+
+Wiedząc, że rekord narusza szereg zasad, jakie pola mam zmienić, żebym to naprawić?
+
+**Odpowiedź**
+
+Znajdź najmniejszą (ważoną) liczbę pól, których wartości mogą być zastąpione, aby wszystkie zasady mogły być spełnione!
+
+```{r}
+error_locations <- locate_errors(modified, rules)
+values(error_locations)[30:37, 3:7]
+summary(error_locations)
+```
+
+Zamieńmy błędne pola na NA:
+
+```{r}
+fixable_data <- replace_errors(retailers, rules)
+# check nr of missings
+sum(is.na(retailers))
+sum(is.na(fixable_data))
+```
+
+## Dedukcyjne czyszczenie danych
+
+`impute_lr`
+
+Wyprowadzaj unikalne imputacje (tam, gdzie to możliwe) na podstawie ograniczeń liniowych. Jeśli `total.rev = 0`, wtedy `turnover` oraz `other.rev` muszą być równe `0`.
+
+`turnover + other.rev == total.rev`
+
+`turnover >= 0`
+
+`other.rev >= 0`
+
+```{r}
+lr_imputed <- impute_lr(fixable_data, rules)
+# check nr of imputations using validate::cells
+cells(start=retailers, fixable=fixable_data, impute_lr=lr_imputed
+, compare='sequential')
+```
+
+`correct_typos`
+
+Sprawdź, czy ograniczenia równowagi liniowej można naprawić, zakładając błąd typograficzny w jednej z liczb.
+
+Jeśli turnover = 100, other.rev = 50 oraz total.rev = 105, zamiana ostatnich 2 cyfr w total.rev naprawia błąd.
+
+```{r}
+typos_corrected <- correct_typos(lr_imputed,rules[1:3])
+
+# Compare progress on rule violation using validate::compare
+compare(rules, lr_imputed, typos_corrected)
+```
+
+## Brakujące obserwacje
+
+
+
+### Missing Completely at Random (MCAR)
+
+MCAR to wartości w zbiorze danych, które brakują całkowicie losowo (MCAR), tj. jeśli zdarzenia, które prowadzą do braku danego elementu danych są niezależne zarówno od obserwowalnych zmiennych, jak i nieobserwowalnych parametrów i występują całkowicie losowo. 
+
+Kiedy dane są MCAR, analiza przeprowadzona na danych jest nieobciążona; jednakże dane rzadko są MCAR. 
+
+W przypadku MCAR, brak danych nie jest związany z żadną zmienną w badaniu.
+
+### Missing at Random (MAR) 
+
+Brak losowy (MAR) występuje wtedy, gdy brak nie jest losowy, ale gdy brak może być w pełni wyjaśniony przez zmienne, o których istnieje pełna informacja. 
+
+Ponieważ MAR jest założeniem, którego nie da się zweryfikować statystycznie, musimy polegać na jego merytorycznej zasadności. 
+
+Przykładem może być to, że mężczyźni rzadziej wypełniają ankietę dotyczącą depresji, ale nie ma to nic wspólnego z ich poziomem depresji, po uwzględnieniu płci.
+
+### Missing Not at Random (MNAR) 
+
+MNAR (znane również jako nonignorable nonresponse) to dane, które nie są ani MAR, ani MCAR (tj. wartość zmiennej, której brakuje, jest związana z powodem jej braku). 
+
+Rozszerzając poprzedni przykład, taka sytuacja miałaby miejsce, gdyby mężczyźni nie wypełnili ankiety dotyczącej depresji z powodu poziomu depresji.
+
+### Analiza braków danych
+
+Jak dokonywać detekcji oraz imputacji przedstawiono na poniższym schemacie:
+
+![](https://github.com/kflisikowski/ds/blob/master/paste-97D7B197.png?raw=true)
+
+Imputacja/interpolacja - zastępowanie średnią, medianą, dominantą, modelem, zaawansowane algorytmy, usuwanie - rozwiązania są dostępne w następujących pakietach:
+
+![](https://github.com/kflisikowski/ds/blob/master/paste-D423037F.png?raw=true){width="624"}
+
+#### Metody dla zmiennej ilościowej
+
+-   zastępowanie średnią, medianą, dominantą
+
+-   KNN -- K-najbliższych sąsiadów
+
+-   RPART -- drzewa losowe
+
+-   "mice" - Multivariate Imputation by Chained Equations --
+    wielowymiarowe wypełnianie przez równania łańcuchowe
+
+#### Metody dla zmiennej jakościowej
+
+-   dominanta
+
+-   RPART - drzewa losowe
+
+-   "mice"
+
+#### Wizualizacja brakujących obserwacji
+
+```{r}
+VIM::aggr(typos_corrected[3:7])
+```
+
+#### Inspekcja brakujących danych
+
+```{r}
+VIM::pbox(typos_corrected[3:7], pos=1, las=2)
+```
+
+#### SIMPUTACJE
+
+Tzw. "**simputacje**" dostarczają:
+
+-   jednolity interfejs,
+
+-   konsekwentnym zachowanie wśród powszechnie stosowanych metodologii,
+
+-   ułatwiają eksperymenty,
+
+-   konfigurację danych do produkcji,
+
+-   integrację z innymi etapami procesu.
+
+`impute_<model>(data, <imputed vars> ~ <predictor vars>)`
+
+**Przykład: liniowa imputacja**
+
+```{r}
+typos_corrected[3:7] %>%
+impute_lm(other.rev ~ turnover) %>%
+head(3)
+```
+
+Łańcuchowe imputacje:
+
+```{r}
+typos_corrected[3:7] %>%
+impute_lm(other.rev ~ turnover + staff) %>%
+impute_lm(other.rev ~ staff) %>%
+head(3)
+```
+
+Odporne ("robust") imputacje:
+
+```{r}
+typos_corrected[3:7] %>%
+impute_rlm(other.rev ~ turnover + staff) %>%
+impute_rlm(other.rev ~ staff) %>%
+head(3)
+```
+
+Wiele zmiennych, te same predyktory:
+
+```{r}
+typos_corrected %>%
+impute_rlm(other.rev + total.rev ~ turnover)
+typos_corrected %>%
+impute_rlm( . - turnover ~ turnover)
+```
+
+Przykład: grupowanie
+
+```{r}
+typos_corrected %>%
+impute_rlm(total.rev ~ turnover | size)
+
+# or, using dplyr::group_by
+typos_corrected %>%
+group_by(size) %>%
+impute_rlm(total.rev ~ turnover)
+```
+
+Przykład: losowe reszty
+
+```{r}
+typos_corrected %>%
+impute_rlm(total.rev ~ turnover | size,
+add_residual="observed")
+typos_corrected %>%
+impute_rlm(total.rev ~ turnover | size,
+add_residual="normal")
+```
+
+Przykład: naucz na *A*, zastosuj dla *B*
+
+```{r}
+m <- MASS::rlm(other.rev ~ turnover + staff
+, data=typos_corrected)
+impute(retailers, other.rev ~ m)
+```
+
+#### Logi zmian
+
+Każdy analityk chciałby wiedzieć, która operacja czyszczenia danych miała wpływ na wartości, statystyki, wyniki walidacji...
+
+**Rozwiązanie**:
+
+Wszystkie dane przepływają przez fajkę *`%>%`*. Widzi ona dane wejściowe i wyjściowe. Użyjmy zatem specjalnego operatora fajki, który mierzy i przechowuje różnice między wejściem a wyjściem.
+
+#### Operator `%>>%`
+
+Pakiet "lumberjack" pozwala na zamianę fajki typu *magrittr* `%>%` na operatora "drwala" `%>>%` Rejestruje on, co dzieje się z Twoimi danymi, gdy przepływają przez `%>>%` Używa on loggera wyeksportowanego przez "drwala" lub walidacji lub definiowania przez własny rejestrator.
+
+```{r}
+imputed <- typos_corrected %>>%
+start_log(log = validate::lbj_cells()) %>>%
+impute_lm(turnover ~ staff) %>>%
+impute_median(other.rev + turnover ~ size) %>>%
+dump_log()
+```
+
+Zobaczmy, jak wygląda plik z logami (jego początek):
+
+```{r}
+read.csv("lbj_cells.csv") %>% head()
+```
+
+## Pakiet dlookr
+
+**Transformacje danych z pakietem "dlookr":**
+
+-   `find_na()` - znajduje zmienną, która zawiera brakujące obserwacje
+
+-   `imputate_na()` - wypełnia brakujące obserwacje
+
+-   `summary.imputation()` oraz `plot.imputation()` - przedstawiają podsumowania i wizualizują przeprowadzone imputacje braków
+
+-   `find_skewness()` - znajduje zmienne skośne i raportuje tę skośność
+
+-   `transform()` - przeprowadza standaryzację, normalizację zmiennych numerycznych
+
+-   `summary.transform()` oraz `plot.transform()` - przedstawiają podsumowania i wizualizują przeprowadzone transformacje
+
+-   `binning()` oraz `binning_by()` konwertuje dane do kategorycznych (ilościowe do jakościowych)
+
+-   `transformation_web_report()` - przeprowadza w/w i tworzy raport z transformacji
+
+Jako przykład, zabrudzimy paczkę danych "Carseats".
+
+```{r}
+?Carseats
+str(Carseats)
+data(Carseats)
+attach(Carseats)
+#Wprowadzamy braki danych: 
+carseats <- ISLR::Carseats  
+suppressWarnings(RNGversion("3.5.0")) 
+set.seed(123) 
+carseats[sample(seq(NROW(carseats)), 20), "Income"] <- NA 
+suppressWarnings(RNGversion("3.5.0")) 
+set.seed(456) 
+carseats[sample(seq(NROW(carseats)), 10), "Urban"] <- NA
+```
+
+**Przykład 1**. Zamieniamy brakujące dochody (20 sztuk) za pomocą mediany:
+
+```{r}
+#wypełniamy brakujące obserwacje
+
+# ?imputate_na
+dochod<-imputate_na(carseats, Income, method = "median")
+
+summary(dochod)
+
+plot(dochod)
+```
+
+**Przykład 2**. Zamieniamy brakujące dochody (20 sztuk) za pomocą metody "mice" wielorównaniowej:
+
+```{r}
+dochod<-imputate_na(carseats, Income, Urban, method = "mice")
+
+summary(dochod)
+
+plot(dochod)
+```
+
+## Obserwacje odstające
+
+Jednowymiarowe:
+
+![](https://github.com/kflisikowski/ds/blob/master/jednowym.png?raw=true)
+
+Wielowymiarowe:
+
+![](https://github.com/kflisikowski/ds/blob/master/dwuwym.png?raw=true)
+
+Metody wykrywania i usuwania obserwacji odstających:
+
+-   wykres ramkowy, rozrzutu
+
+-   Z-score (reguła 3 sigm - 3 odchyleń od średniej)
+
+-   testy statystyczne (Cook'a, Grubbs'a, Tukey'a)
+
+-   percentyle
+
+-   filtr Hampela
+
+-   dystans Cook'a - dla wielowymiarowych
+
+**Przykład 3**. Zamiana wartości odstających komendą imputate_outlier()
+
+```{r}
+# ?imputate_outlier
+
+ceny<-imputate_outlier(carseats, Price, method="capping")
+
+summary(ceny)
+
+plot(ceny)
+```
+
+## Standaryzacja danych
+
+**Standaryzacja:**
+
+-   **Metoda z-score** -- jest to taka standaryzacja danych, która sprowadzi naszą zmienną do skali uniwersalnej, bez wpływu średniej i odchylenie standardowego -- od zmiennej musimy odjąć średnią i podzielić przez odchylenie: dane otrzymują średnią równą 0 i odchylenie równe 1.
+
+-   Metoda "**minmax**" - inna odmiana standaryzacji - względem minimum i maksimum: od wartości zmiennej odejmujemy minimum i dzielimy to przez rozstęp: **(x-min)/(max-min).**
+
+**Jak rozwiązać problem ze skośnymi danymi? Transformować!**
+
+-   log -- transformacja z użyciem logarytmu log(x)
+
+-   log+1 -- tak jak wyżej, ale umożliwia badanie danych, które zawierają 0
+
+-   sqrt -- pierwiastek
+
+-   1/x
+
+-   x^2
+
+-   x^3
+
+-   metoda Boxa-Coxa
+
+**Przykład 4.** Za pomocą komendy "mutate" oraz "transform" dokonaj standaryzacji tworząc nową zmienną metodą z-score oraz minmax i wyświetl je na wykresie ramkowym:
+
+```{r}
+carseats$Income<-as.numeric(carseats$Income)   #usuwam informacje o imputacjach
+
+carseats %>% 
+  mutate(dochody_z = transform(carseats$Income, method = "zscore"),
+         dochody_minmax = transform(carseats$Income, method = "minmax"))  %>% 
+  select(dochody_z, dochody_minmax) %>% 
+  boxplot()
+
+```
+
+**Przykład 5.** Znajdź zmienne (zmienną) w ramce danych, które stwarza(ją) problem skośności.
+
+-   znajdujemy zmienne - które to zmienne stwarzają problem?
+
+    ```{r}
+    find_skewness(carseats)
+    ```
+
+-   to samo co powyżej, ale po nazwie:
+
+```{r}
+find_skewness(carseats, index=FALSE)
+```
+
+-   policzmy wskaźnik asymetrii dla zmiennych:
+
+```{r}
+find_skewness(carseats, value=TRUE)
+```
+
+-   policzmy wskaźnik asymetrii dla zmiennych i filtrujemy tylko te, które mają skośność > 0.1:
+
+```{r}
+find_skewness(carseats, value=TRUE, thres=0.1)
+hist(carseats$Advertising)
+```
+
+w takim razie musimy dokonać transformacji tej skośnej zmiennej:
+
+```{r}
+advertising_log <- transform(carseats$Advertising, method = "log")
+advertising_log
+summary(advertising_log)
+plot(advertising_log)
+```
+
+## Kategoryzacja danych
+
+Kategoryzacja danych -- tzw. BINNING: `binning()` - transformuje numeryczne, ilościowe zmienne w jakościowe - kategoryzowane z etykietami.
+
+Następujące typy kategoryzacji są wspierane:
+
+-   "quantile" - kategoryzowanie po kwantylach rozkładu zmiennej (zapewnia się w ten sposób takie same liczebności w kolejnych kategoriach)
+
+-   "equal" - kategoryzowanie tak, aby każda nowo utworzona klasa miała tę samą długość
+
+-   "pretty" - kompromis między 2 wyżej wymienionymi
+
+-   "kmeans" - kategoryzacja z użyciem algorytmu K-średnich
+
+-   "bclust" - kategoryzacja z użyciem algorytmu "bagged clustering"
+
+**Przykład 6.** Używając metody kwantylowej dokonaj podziału i kategoryzacji zmiennej "Income":
+
+```{r}
+dochod_kat<-binning(carseats$Income, type="quantile")
+summary(dochod_kat)
+plot(dochod_kat)
+```
+
+Możemy też przeprowadzić kategoryzację wg liczby kategorii:
+
+```{r}
+dochod_4<- binning(carseats$Income, nbins = 4, labels = c("niskie","srednie","wysokie", "bwysokie"))
+summary(dochod_4)
+plot(dochod_4)
+```
+
+## Dyskretyzacja zmiennych
+
+Jeśli zależy nam na stworzeniu nowej zmiennej kategoryzowanej, której rozkład będzie zależny idealnie od zmiennej referencyjnej -- w takim przypadku należy skorzystać z algorytmu optymalnej kategoryzacji.
+
+Np. kategoryzacja wg zmiennej Yes/No, wg ryzyka kredytowego itp.
+
+**Przykład 7.** Kategoryzujemy zmienną "Advertising" wg zmiennej referencyjnej "US":
+
+```{r}
+# optimal binning
+bin <- binning_by(carseats, y="US", x="Advertising")
+summary(bin)
+```
+
+UWAGA! Co to takiego *information value* i jak ją się
+interpretuje? Zwróć uwagę na inne metryki i testy w raporcie.
+
+Możemy w końcu zwizualizować optymalną kategoryzację:
+
+```{r}
+plot(bin)
+```
+
+Na koniec - możemy wykonać raport podsumowujący wszystkie operacje związane z czyszczeniem danych:
+
+-   w formacie PDF (pamiętajmy o Tex, sterownikach...).
+
+```{r eval=FALSE, include=FALSE}
+# carseats %>% transformation_report(target = US)
+```
+
+-   w formacie HTML:
+
+```{r echo=TRUE, message=FALSE, warning=FALSE}
+#carseats %>% transformation_web_report(target = US, output_format = "html", output_file ="transformation_carseats.html")
+```
+
+## Zadanie domowe 
+
+Korzystając z paczki danych "germancredit" dotyczącą oceny kredytowej (creditability) wybranych klientów pewnego banku:
+
+Czy w zbiorze danych mamy obserwacje brakujące?
+
+Proszę dokonać kategoryzacji zmiennej "age.in.years" (wiek w latach) wg oceny kredytowej "creditability". 
+
+Podaj i zinterpretuj wskaźniki informacyjne. Oceń skośność zmiennych ilościowych. 
+
+Sprawdź, czy nie mamy obserwacji odstających dla zmiennej "age.in.years" (wiek w latach). Jeśli są - dokonaj imputacji wybraną przez siebie metodą. 
+
+```{r zadanie_domowe}
+data("germancredit")
+# optimal binning:
+???
+# pokaż wszystkie kategorie:
+extract(bin) 
+```
+
+Po więcej informacji nt. pakietu *'dlookr'* zapraszam na jego [stronę domową](https://github.com/choonghyunryu/dlookr) z rozwiązanymi przykładami.
