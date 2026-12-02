@@ -28,6 +28,9 @@ vis_miss(dane_kraje)
 
 gg_miss_fct(dane, fct = Age)
 gg_miss_fct(dane_kraje, fct = Age)
+```{r}
+vis_miss(dane)
+```
 
 
 
